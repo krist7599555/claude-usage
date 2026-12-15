@@ -1,0 +1,26 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and self-check
+        run: |
+          [[ "$GITHUB_REF" == refs/tags/v* ]] && export VERSION=${GITHUB_REF_NAME#v}
+          ./build.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: dmg, path: dist/*.dmg }
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env: { GH_TOKEN: ${{ github.token }} }
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "Claude Usage ${GITHUB_REF_NAME#v}" --notes "![screenshot](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/screenshot.png?raw=true)
+
+          Not notarized: after dragging the app to Applications, right-click it and choose Open, or run \`xattr -dr com.apple.quarantine /Applications/ClaudeUsage.app\`."
