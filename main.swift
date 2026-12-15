@@ -371,11 +371,11 @@ struct UpdateBanner: View {
     switch updater.state {
     case .idle: EmptyView()
     case .checking: row { ProgressView().controlSize(.small); Text("Checking for updates…") }
-    case .upToDate: row { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green); Text("You have the latest version") }
+    case .upToDate: row { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green); Text("\(version ?? "dev") is the latest version") }
     case .installing(let r): row { ProgressView().controlSize(.small); Text("Updating to \(r.version), the app will reopen…") }
     case .available(let r): row {
       Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
-      Text("\(r.version) is available").help("You have \(version ?? "dev")")
+      Text("\(version ?? "dev") → \(r.version)").help("Version \(r.version) is available")
       Link("What's new", destination: r.html_url)
       Spacer()
       Button("Update now") { Task { await updater.update(to: r) } }.controlSize(.small).buttonStyle(.borderedProminent)
