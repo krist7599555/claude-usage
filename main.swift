@@ -4,15 +4,22 @@ import CryptoKit
 import ServiceManagement
 import SwiftUI
 
-struct Window: Decodable { let utilization: Double?; let resets_at: String? }
-struct Usage: Decodable { let five_hour: Window?; let seven_day: Window? }
+struct Window: Codable { let utilization: Double?; let resets_at: String? }
+struct Usage: Codable {
+  let five_hour: Window?; let seven_day: Window?
+  /// Neither window has reset since, so the numbers still mean something.
+  func holds(now: Date = .now) -> Bool { [five_hour, seven_day].allSatisfy { parseDate($0?.resets_at).map { $0 > now } ?? true } }
+}
+struct APIError: Decodable { struct Body: Decodable { let message: String }; let error: Body }
 
-struct Profile: Identifiable {
+struct Profile: Identifiable, Codable {
   let id: String
   var usage: Usage?
   var error: String?
   var expiresAt: Date?
   var email: String?
+  var fetched: Date?  // when `usage` came in; older than the last try when that one failed
+  var retryAt: Date?  // rate limited until then
   var expired: Bool { error?.hasPrefix("token expired") == true || (expiresAt.map { $0 < .now } ?? false) }
   /// No token left to refresh: only a new browser login helps.
   var needsLogin: Bool { error == "login ended" || error == "not logged in" }
@@ -59,7 +66,8 @@ func run(_ path: String, _ args: [String], env: [String: String] = [:], timeout:
   }.value
 }
 
-func load(_ name: String) async -> Profile {
+/// `last` is what was known before: kept when the API fails, and used as is when asking again would be too soon (unless `force`).
+func load(_ name: String, last: Profile? = nil, force: Bool = false) async -> Profile {
   var p = Profile(id: name)
   // Claude Code caches the logged-in account in the profile's .claude.json.
   if let data = FileManager.default.contents(atPath: "\(home)/.\(name)/.claude.json"),
@@ -77,24 +85,119 @@ func load(_ name: String) async -> Profile {
   if let ms = oauth["expiresAt"] as? Double { p.expiresAt = Date(timeIntervalSince1970: ms / 1000) }
   // Claude Code blanks the tokens once a login reaches its time limit; the API answers an empty token with a misleading 429.
   if token.isEmpty { p.error = "login ended"; return p }
+  if let last, last.email == p.email {  // not another account's numbers after a new login
+    if last.usage?.holds() == true { p.usage = last.usage; p.fetched = last.fetched }
+    if !force {
+      if let t = last.retryAt, t > .now { p.error = last.error; p.retryAt = t; return p }
+      if p.usage != nil, let f = p.fetched, abs(f.timeIntervalSinceNow) < 60 { return p }
+    }
+  }
   var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
   req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
   req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
   do {
     let (data, resp) = try await URLSession.shared.data(for: req)
-    switch (resp as? HTTPURLResponse)?.statusCode {
-    case 200: p.usage = try JSONDecoder().decode(Usage.self, from: data)
-    case 401: p.error = "token expired"
-    case let status: p.error = "HTTP \(status ?? 0)"
+    let http = resp as? HTTPURLResponse
+    switch http?.statusCode {
+    case 200: p.usage = try JSONDecoder().decode(Usage.self, from: data); p.fetched = .now
+    case 401: p.error = "token expired"; p.usage = nil
+    case let status:
+      p.error = "HTTP \(status ?? 0)" + ((try? JSONDecoder().decode(APIError.self, from: data)).map { ": \($0.error.message)" } ?? "")
+      // At least a minute: the API also answers "retry-after: 0" while still refusing.
+      if status == 429 { p.retryAt = .now.addingTimeInterval(max(http?.value(forHTTPHeaderField: "retry-after").flatMap(Double.init) ?? 0, 60)) }
     }
   } catch { p.error = error.localizedDescription }
   return p
+}
+
+let repo = "krist7599555/claude-usage"
+let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String  // nil when the bare binary runs outside its .app
+
+struct Release: Decodable {
+  struct Asset: Decodable { let name: String, browser_download_url: URL, digest: String? }
+  let tag_name: String, html_url: URL, assets: [Asset]
+  var version: String { String(tag_name.drop { $0 == "v" }) }
+}
+struct Failure: LocalizedError { let errorDescription: String?; init(_ s: String) { errorDescription = s } }
+
+func newer(_ a: String, than b: String) -> Bool { a.compare(b, options: .numeric) == .orderedDescending }
+
+func latestRelease() async throws -> Release {
+  let (data, resp) = try await URLSession.shared.data(from: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
+  let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+  guard status == 200 else { throw Failure("GitHub answered HTTP \(status)") }
+  return try JSONDecoder().decode(Release.self, from: data)
+}
+
+/// Downloads the release's dmg and swaps the app in it for the one at `app`, which stays untouched if any step fails.
+/// ponytail: the digest comes from GitHub too, so it catches a broken download, not a hijacked account; sign releases with a separate key if that matters.
+func install(_ r: Release, over app: URL) async throws {
+  guard let dmg = r.assets.first(where: { $0.name.hasSuffix(".dmg") }), let digest = dmg.digest else { throw Failure("no verifiable dmg in \(r.tag_name)") }
+  let fm = FileManager.default
+  // On the app's own volume, so the final swap is a rename. Throws where the app can't be replaced, such as on the dmg itself.
+  let tmp = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
+  defer { try? fm.removeItem(at: tmp) }
+  let (data, resp) = try await URLSession.shared.data(from: dmg.browser_download_url)
+  guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("download failed") }
+  guard "sha256:" + SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest else { throw Failure("download is corrupt") }
+  let file = tmp.appending(path: "update.dmg"), mount = tmp.appending(path: "mount"), new = tmp.appending(path: "new.app")
+  try data.write(to: file)
+  guard await run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint", mount.path, file.path]).0 == 0 else { throw Failure("cannot open the dmg") }
+  let copied = await run("/usr/bin/ditto", [mount.appending(path: "ClaudeUsage.app").path, new.path]).0 == 0
+  _ = await run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", mount.path])
+  let info = NSDictionary(contentsOf: new.appending(path: "Contents/Info.plist"))
+  guard copied, info?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier, info?["CFBundleShortVersionString"] as? String == r.version,
+        await run("/usr/bin/codesign", ["--verify", "--strict", new.path]).0 == 0
+  else { throw Failure("the dmg does not hold a valid \(r.version) app") }
+  _ = try fm.replaceItemAt(app, withItemAt: new)
+}
+
+@MainActor final class Updater: ObservableObject {
+  enum State { case idle, checking, upToDate, available(Release), installing(Release), failed(String) }
+  @Published var state = State.idle
+  @Published var auto = UserDefaults.standard.object(forKey: "autoUpdateCheck") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(auto, forKey: "autoUpdateCheck"); if auto { Task { await check(quiet: true) } } }
+  }
+
+  init(live: Bool = true) {
+    if live { Task { while true { if auto { await check(quiet: true) }; try? await Task.sleep(for: .seconds(86400)) } } }
+  }
+
+  /// Quiet (automatic) checks only ever speak up about a new version.
+  func check(quiet: Bool) async {
+    guard let version else { return }
+    switch state { case .checking, .installing: return; case .available where quiet: break; default: if !quiet { state = .checking } }
+    do {
+      let r = try await latestRelease()
+      if case .installing = state { return }
+      if newer(r.version, than: version) { state = .available(r) } else if !quiet {
+        state = .upToDate
+        try? await Task.sleep(for: .seconds(4))
+        if case .upToDate = state { state = .idle }
+      }
+    } catch { if !quiet { state = .failed("Update check failed: \(error.localizedDescription)") } }
+  }
+
+  func update(to r: Release) async {
+    state = .installing(r)
+    do {
+      let app = Bundle.main.bundleURL
+      try await install(r, over: app)
+      // Outlives this app and reopens it. -n: LaunchServices can still list the app for a moment after it quits, and a plain open then starts nothing.
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: "/bin/sh")
+      p.arguments = ["-c", #"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; open -n "$2""#, "sh", "\(ProcessInfo.processInfo.processIdentifier)", app.path]
+      try p.run()
+      NSApp.terminate(nil)
+    } catch { state = .failed("Update failed: \(error.localizedDescription)") }
+  }
 }
 
 @MainActor final class Store: ObservableObject {
   @Published var profiles: [Profile] = []
   @Published var refreshing: Set<String> = []
   @Published var updated: Date?
+  private var next: Task<Void, Never>?
   private var hidden = Set(UserDefaults.standard.stringArray(forKey: "hidden") ?? [])
 
   var available: [String] {
@@ -107,17 +210,35 @@ func load(_ name: String) async -> Profile {
     profiles.compactMap { p in p.usage.map { (p.id, score($0)) } }.filter { $0.1 >= 0 }.max { $0.1 < $1.1 }?.0
   }
 
-  init(live: Bool = true) { if live { Task { while true { await reload(); try? await Task.sleep(for: .seconds(300)) } } } }
+  init(live: Bool = true) {
+    guard live else { return }
+    // Kept across launches, so a restart neither starts empty nor asks the API again right away.
+    profiles = UserDefaults.standard.data(forKey: "profiles").flatMap { try? JSONDecoder().decode([Profile].self, from: $0) } ?? []
+    Task { await reload() }
+  }
 
-  func reload() async {
+  /// Every 5 minutes, or sooner when a rate limit ends before that.
+  private func schedule() {
+    let wait = profiles.compactMap { $0.retryAt?.timeIntervalSinceNow }.filter { $0 > 0 }.min() ?? 300
+    next?.cancel()
+    next = Task {
+      try? await Task.sleep(for: .seconds(min(wait + 1, 300)))
+      if !Task.isCancelled { Task { await reload() } }  // its own task, so rescheduling never cancels a request
+    }
+  }
+
+  func reload(force: String? = nil) async {
     let names = available.filter { !hidden.contains($0) }
     profiles = names.map { n in profiles.first { $0.id == n } ?? Profile(id: n) }
+    let last = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
     let loaded = await withTaskGroup(of: Profile.self) { g in
-      for n in names { g.addTask { await load(n) } }
+      for n in names { g.addTask { await load(n, last: last[n], force: n == force) } }
       return await g.reduce(into: [String: Profile]()) { $0[$1.id] = $1 }
     }
     profiles = names.compactMap { loaded[$0] }
-    updated = .now
+    updated = profiles.compactMap(\.fetched).max()
+    UserDefaults.standard.set(try? JSONEncoder().encode(profiles), forKey: "profiles")
+    schedule()
   }
 
   func shown(_ name: String) -> Binding<Bool> {
@@ -144,7 +265,7 @@ func load(_ name: String) async -> Profile {
     refreshing.insert(name)
     // -i: version managers such as mise put claude on PATH in .zshrc, which a login-only shell skips.
     let (code, out) = await run("/bin/zsh", ["-lic", command, "zsh", p?.email ?? ""], env: ["CLAUDE_CONFIG_DIR": "\(home)/.\(name)"])
-    await reload()
+    await reload(force: name)
     refreshing.remove(name)
     if code != 0, let i = profiles.firstIndex(where: { $0.id == name }), profiles[i].expired, !profiles[i].needsLogin {
       let why = out.split(whereSeparator: \.isNewline).last.map(String.init) ?? "claude exited with \(code)"
@@ -227,10 +348,14 @@ struct ProfileView: View {
       if let u = p.usage {
         Bar(title: "5h", window: u.five_hour, length: session, now: now)
         Bar(title: "Week", window: u.seven_day, length: week, now: now)
-      } else if let e = p.error {
-        Label(e, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.red)
-      } else {
+      } else if p.error == nil {
         ProgressView().controlSize(.small)
+      }
+      if let e = p.error {
+        let age = p.usage == nil ? nil : p.fetched.map { "Numbers are from \(dur(now.timeIntervalSince($0))) ago." }
+        let retry = p.retryAt.map { "Next try at \(clock($0, weekday: false))." }
+        Label([e, age, retry].compactMap { $0 }.joined(separator: " "), systemImage: "exclamationmark.triangle")
+          .font(.caption).foregroundStyle(p.usage == nil ? .red : .orange).fixedSize(horizontal: false, vertical: true)
       }
     }
     .padding(12)
@@ -239,8 +364,40 @@ struct ProfileView: View {
   }
 }
 
+/// Only there when an update has something to say.
+struct UpdateBanner: View {
+  @EnvironmentObject var updater: Updater
+  var body: some View {
+    switch updater.state {
+    case .idle: EmptyView()
+    case .checking: row { ProgressView().controlSize(.small); Text("Checking for updates…") }
+    case .upToDate: row { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green); Text("You have the latest version") }
+    case .installing(let r): row { ProgressView().controlSize(.small); Text("Updating to \(r.version), the app will reopen…") }
+    case .available(let r): row {
+      Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
+      Text("\(r.version) is available").help("You have \(version ?? "dev")")
+      Link("What's new", destination: r.html_url)
+      Spacer()
+      Button("Update now") { Task { await updater.update(to: r) } }.controlSize(.small).buttonStyle(.borderedProminent)
+    }
+    case .failed(let why): row {
+      Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
+      Text(why).lineLimit(3).help(why)
+      Spacer()
+      Link("Download", destination: URL(string: "https://github.com/\(repo)/releases/latest")!)
+      Button { updater.state = .idle } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).accessibilityLabel("Dismiss")
+    }
+    }
+  }
+  func row(@ViewBuilder _ content: () -> some View) -> some View {
+    HStack(spacing: 6, content: content).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 12).padding(.vertical, 8).background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+  }
+}
+
 struct Panel: View {
   @EnvironmentObject var store: Store
+  @EnvironmentObject var updater: Updater
   var body: some View {
     TimelineView(.periodic(from: .now, by: 60)) { t in
       VStack(alignment: .leading, spacing: 10) {
@@ -251,11 +408,20 @@ struct Panel: View {
           Button { Task { await store.reload() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless)
         }
         ForEach(store.profiles) { ProfileView(p: $0, now: t.date) }
+        UpdateBanner()
         HStack {
           Menu("Profiles") { ForEach(store.available, id: \.self) { Toggle($0, isOn: store.shown($0)) } }
             .menuStyle(.borderlessButton).fixedSize()
           Spacer()
-          Toggle("Launch at login", isOn: store.launchAtLogin).toggleStyle(.checkbox)
+          Menu("Settings") {
+            Toggle("Launch at login", isOn: store.launchAtLogin)
+            Toggle("Check for updates automatically", isOn: $updater.auto)
+            Divider()
+            Section("Claude Usage \(version ?? "dev")") {
+              Button("Check for Updates Now") { Task { await updater.check(quiet: false) } }
+              Link("View on GitHub", destination: URL(string: "https://github.com/\(repo)")!)
+            }
+          }.menuStyle(.borderlessButton).fixedSize()
           Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless)
         }.font(.caption).foregroundStyle(.secondary).padding(.top, 2)
       }.padding(14).frame(width: 340)
@@ -269,6 +435,8 @@ func selfCheck() {
   precondition(pace(resetsAt: now.addingTimeInterval(week / 4), window: week, now: now) == 0.75)
   precondition(pace(resetsAt: now.addingTimeInterval(-60), window: week, now: now) == 1)
   let iso = { (d: Date) in ISO8601DateFormatter().string(from: d) }
+  precondition(Usage(five_hour: Window(utilization: 1, resets_at: iso(now.addingTimeInterval(60))), seven_day: nil).holds(now: now))
+  precondition(!Usage(five_hour: Window(utilization: 1, resets_at: iso(now.addingTimeInterval(-60))), seven_day: nil).holds(now: now))
   let full = Usage(five_hour: Window(utilization: 100, resets_at: nil), seven_day: Window(utilization: 10, resets_at: nil))
   let soon = Usage(five_hour: nil, seven_day: Window(utilization: 50, resets_at: iso(now.addingTimeInterval(10 * 3600))))
   let late = Usage(five_hour: nil, seven_day: Window(utilization: 10, resets_at: iso(now.addingTimeInterval(100 * 3600))))
@@ -276,6 +444,7 @@ func selfCheck() {
   precondition(score(soon, now: now) > score(late, now: now))  // 5%/h beats 0.9%/h
   precondition([dur(-5), dur(27 * 60), dur(6 * 3600 + 27 * 60), dur(2 * 86400 + 13 * 3600)] == ["0m", "27m", "6h 27m", "2d 13h"])
   let bkk = TimeZone(secondsFromGMT: 7 * 3600)!, sat = parseDate("2026-12-19T10:00:00+00:00")!
+  precondition(newer("1.1.10", than: "1.1.9") && newer("1.2.0", than: "1.1.10") && !newer("1.1.4", than: "1.1.4") && !newer("1.1.4", than: "1.2.0"))
   precondition(Profile(id: "a", error: "login ended").needsLogin && !Profile(id: "a", error: "token expired: x").needsLogin)
   precondition(Profile(id: "a", error: "token expired: x").expired)
   precondition(clock(sat, weekday: true, tz: bkk) == "ส. 17:00" && clock(sat, weekday: false, tz: bkk) == "17:00")
@@ -311,7 +480,7 @@ func selfCheck() {
     Profile(id: "claude-old", error: "token expired", email: "old@example.com"),
   ]
   store.updated = .now.addingTimeInterval(-120)
-  return Panel().environmentObject(store).background(Color(white: 0.12)).environment(\.colorScheme, .dark)
+  return Panel().environmentObject(store).environmentObject(Updater(live: false)).background(Color(white: 0.12)).environment(\.colorScheme, .dark)
 }
 
 @MainActor func icon() -> some View { ZStack {
@@ -323,6 +492,7 @@ func selfCheck() {
 
 @main struct ClaudeUsage: App {
   @StateObject private var store = Store()
+  @StateObject private var updater = Updater()
   init() {
     let args = CommandLine.arguments
     if args.contains("--check") { selfCheck(); exit(0) }
@@ -331,7 +501,7 @@ func selfCheck() {
   }
   var body: some Scene {
     MenuBarExtra {
-      Panel().environmentObject(store)
+      Panel().environmentObject(store).environmentObject(updater)
     } label: {
       Image(systemName: "gauge.medium")
       if let best = store.best { Text(best.replacingOccurrences(of: "claude-", with: "")) }

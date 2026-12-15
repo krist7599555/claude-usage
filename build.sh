@@ -2,7 +2,7 @@
 # Builds dist/ClaudeUsage.app (menu bar only) and checks it.
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=${VERSION:-1.1.4}
+VERSION=${VERSION:-1.2.0}
 APP=dist/ClaudeUsage.app
 rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp AppIcon.icns "$APP/Contents/Resources/"

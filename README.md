@@ -10,6 +10,10 @@ Menu bar panel with Claude Code plan usage for each `~/.claude-*` profile.
 - **Refresh** shows on an expired token: it runs `claude -p hi` in that profile, which refreshes the token.
 - **Log in** shows when the login itself has ended and cannot be refreshed: it runs `claude auth login` in that profile, which opens the browser.
 - **Profiles** menu: tick which `~/.claude-*` dirs to show.
+- **Settings** menu: launch at login, automatic update check (daily, on GitHub), check now, version.
+  A new version shows as a banner; **Update now** installs it and reopens the app.
+
+When the usage API fails or rate limits, the card keeps the last numbers, says why and when it tries again.
 
 ## Install
 
