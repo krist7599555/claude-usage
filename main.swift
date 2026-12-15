@@ -13,7 +13,9 @@ struct Profile: Identifiable {
   var error: String?
   var expiresAt: Date?
   var email: String?
-  var expired: Bool { error == "token expired" || (expiresAt.map { $0 < .now } ?? false) }
+  var expired: Bool { error?.hasPrefix("token expired") == true || (expiresAt.map { $0 < .now } ?? false) }
+  /// No token left to refresh: only a new browser login helps.
+  var needsLogin: Bool { error == "login ended" || error == "not logged in" }
 }
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -38,16 +40,19 @@ func score(_ u: Usage, now: Date = .now) -> Double {
   return (100 - w) / max(hours, 1)
 }
 
-func run(_ path: String, _ args: [String], env: [String: String] = [:]) async -> (Int32, String) {
+func run(_ path: String, _ args: [String], env: [String: String] = [:], timeout: TimeInterval = 300) async -> (Int32, String) {
   await Task.detached {
     let p = Process(), pipe = Pipe()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 }
     p.currentDirectoryURL = URL(fileURLWithPath: home)
+    p.standardInput = FileHandle.nullDevice
     p.standardOutput = pipe
     p.standardError = pipe
     do { try p.run() } catch { return (-1, error.localizedDescription) }
+    // A login abandoned in the browser would otherwise wait forever.
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { if p.isRunning { p.terminate() } }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return (p.terminationStatus, String(decoding: data, as: UTF8.self))
@@ -70,6 +75,8 @@ func load(_ name: String) async -> Profile {
         let token = oauth["accessToken"] as? String
   else { p.error = "not logged in"; return p }
   if let ms = oauth["expiresAt"] as? Double { p.expiresAt = Date(timeIntervalSince1970: ms / 1000) }
+  // Claude Code blanks the tokens once a login reaches its time limit; the API answers an empty token with a misleading 429.
+  if token.isEmpty { p.error = "login ended"; return p }
   var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
   req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
   req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
@@ -130,11 +137,19 @@ func load(_ name: String) async -> Profile {
   }
 
   /// One message through Claude Code, which refreshes an expired token and writes it back to the Keychain.
+  /// When there is no token left to refresh, a browser login instead.
   func refresh(_ name: String) async {
+    let p = profiles.first { $0.id == name }
+    let command = p?.needsLogin != true ? "exec claude -p hi" : p?.email == nil ? "exec claude auth login" : #"exec claude auth login --email "$1""#
     refreshing.insert(name)
-    _ = await run("/bin/zsh", ["-lc", "claude -p hi"], env: ["CLAUDE_CONFIG_DIR": "\(home)/.\(name)"])
-    refreshing.remove(name)
+    // -i: version managers such as mise put claude on PATH in .zshrc, which a login-only shell skips.
+    let (code, out) = await run("/bin/zsh", ["-lic", command, "zsh", p?.email ?? ""], env: ["CLAUDE_CONFIG_DIR": "\(home)/.\(name)"])
     await reload()
+    refreshing.remove(name)
+    if code != 0, let i = profiles.firstIndex(where: { $0.id == name }), profiles[i].expired, !profiles[i].needsLogin {
+      let why = out.split(whereSeparator: \.isNewline).last.map(String.init) ?? "claude exited with \(code)"
+      profiles[i].error = "token expired: \(why)"
+    }
   }
 }
 
@@ -201,8 +216,8 @@ struct ProfileView: View {
         Spacer()
         if store.refreshing.contains(p.id) {
           ProgressView().controlSize(.small)
-        } else if p.expired {
-          Button("Refresh") { Task { await store.refresh(p.id) } }.controlSize(.small)
+        } else if p.expired || p.needsLogin {
+          Button(p.needsLogin ? "Log in" : "Refresh") { Task { await store.refresh(p.id) } }.controlSize(.small)
         } else if let e = p.expiresAt {
           Label(dur(e.timeIntervalSince(now)), systemImage: "key").font(.caption2).foregroundStyle(.tertiary)
             .help("Login token expires in")
@@ -261,6 +276,8 @@ func selfCheck() {
   precondition(score(soon, now: now) > score(late, now: now))  // 5%/h beats 0.9%/h
   precondition([dur(-5), dur(27 * 60), dur(6 * 3600 + 27 * 60), dur(2 * 86400 + 13 * 3600)] == ["0m", "27m", "6h 27m", "2d 13h"])
   let bkk = TimeZone(secondsFromGMT: 7 * 3600)!, sat = parseDate("2026-12-19T10:00:00+00:00")!
+  precondition(Profile(id: "a", error: "login ended").needsLogin && !Profile(id: "a", error: "token expired: x").needsLogin)
+  precondition(Profile(id: "a", error: "token expired: x").expired)
   precondition(clock(sat, weekday: true, tz: bkk) == "ส. 17:00" && clock(sat, weekday: false, tz: bkk) == "17:00")
   print("ok")
 }

@@ -8,6 +8,7 @@ Menu bar panel with Claude Code plan usage for each `~/.claude-*` profile.
   Orange = ahead of it, green = quota to spare.
 - **USE NOW** marks the profile to use now: most weekly quota left per hour before its reset.
 - **Refresh** shows on an expired token: it runs `claude -p hi` in that profile, which refreshes the token.
+- **Log in** shows when the login itself has ended and cannot be refreshed: it runs `claude auth login` in that profile, which opens the browser.
 - **Profiles** menu: tick which `~/.claude-*` dirs to show.
 
 ## Install
