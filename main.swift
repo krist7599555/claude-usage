@@ -1,6 +1,7 @@
 // Claude Usage: a menu bar panel with Claude Code plan usage (/usage data) for each ~/.claude-* profile.
 // Same source as ~/.local/bin/claude-usage. ponytail: undocumented endpoint behind /usage; may break on a Claude Code update.
 import CryptoKit
+import ServiceManagement
 import SwiftUI
 
 struct Window: Decodable { let utilization: Double?; let resets_at: String? }
@@ -120,6 +121,14 @@ func load(_ name: String) async -> Profile {
     })
   }
 
+  /// Login item for this app bundle (System Settings › General › Login Items).
+  var launchAtLogin: Binding<Bool> {
+    Binding(get: { SMAppService.mainApp.status == .enabled }, set: { on in
+      self.objectWillChange.send()
+      try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+    })
+  }
+
   /// One message through Claude Code, which refreshes an expired token and writes it back to the Keychain.
   func refresh(_ name: String) async {
     refreshing.insert(name)
@@ -231,6 +240,7 @@ struct Panel: View {
           Menu("Profiles") { ForEach(store.available, id: \.self) { Toggle($0, isOn: store.shown($0)) } }
             .menuStyle(.borderlessButton).fixedSize()
           Spacer()
+          Toggle("Launch at login", isOn: store.launchAtLogin).toggleStyle(.checkbox)
           Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless)
         }.font(.caption).foregroundStyle(.secondary).padding(.top, 2)
       }.padding(14).frame(width: 340)
