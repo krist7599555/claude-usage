@@ -1,0 +1,16 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and self-check
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: dmg, path: 'dist/*.dmg' }

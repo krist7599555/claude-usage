@@ -22,5 +22,5 @@ The build is not notarized: right-click the app and choose Open, or run
 ./build.sh && open dist/ClaudeUsage.app   # also writes dist/ClaudeUsage-$VERSION.dmg
 ```
 
-A `v*` tag pushed to GitHub builds the dmg in CI and publishes it as a release.
+CI builds and self-checks every push to `main`. Releases are made locally: `./release.sh 1.1.4` builds the dmg, tags, pushes and publishes it.
 The screenshot and icon are rendered from fake data: `ClaudeUsage --screenshot docs/screenshot.png`, `--icon <png>`.
